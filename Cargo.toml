@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["cli", "rust"]
+
+# Solutions are built with this profile; the CLI itself runs from the dev profile.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1

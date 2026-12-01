@@ -1,0 +1,3 @@
+#!/bin/sh
+# Wrapper around the CLI in cli/. Works from any directory.
+exec cargo run -q --manifest-path "$(dirname "$0")/Cargo.toml" -p aoc -- "$@"
