@@ -133,17 +133,61 @@ struct Select {
 
 #[derive(Args)]
 struct InputArg {
-    /// Use data/dayNN/<NAME>.txt instead of the real input
+    /// Use data/dayNN/<NAME>.txt instead of the real input; `-` reads the input from stdin
     #[arg(short, long, value_name = "NAME", default_value = "input")]
     input: String,
     /// Shorthand for --input example
     #[arg(short, long, conflicts_with = "input")]
     example: bool,
+    /// Use TEXT itself as the input; `\n` and `\t` are turned into a newline and a tab
+    #[arg(short = 'c', long, value_name = "TEXT", conflicts_with_all = ["input", "example"])]
+    text: Option<String>,
+}
+
+/// An input to run on: a label for the output and the file holding it.
+struct Input {
+    label: String,
+    path: PathBuf,
+    /// Inline and stdin inputs live in a temporary file that is deleted afterwards.
+    temporary: bool,
+}
+
+impl Input {
+    fn named(day: u8, name: &str) -> Input {
+        Input { label: name.into(), path: data_dir(day).join(format!("{name}.txt")), temporary: false }
+    }
+
+    fn temporary(label: &str, mut text: String) -> Result<Input> {
+        // Real inputs end with a newline, so solutions may rely on it.
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        let path = std::env::temp_dir().join(format!("aoc-input-{}.txt", std::process::id()));
+        fs::write(&path, text).with_context(|| format!("cannot write {}", path.display()))?;
+        Ok(Input { label: label.into(), path, temporary: true })
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl InputArg {
-    fn name(self) -> String {
-        if self.example { "example".into() } else { self.input }
+    fn resolve(self, day: u8) -> Result<Input> {
+        if let Some(text) = self.text {
+            return Input::temporary("inline", text.replace("\\n", "\n").replace("\\t", "\t"));
+        }
+        if self.example {
+            return Ok(Input::named(day, "example"));
+        }
+        if self.input == "-" {
+            return Input::temporary("stdin", io::read_to_string(io::stdin()).context("cannot read stdin")?);
+        }
+        Ok(Input::named(day, &self.input))
     }
 }
 
@@ -178,12 +222,12 @@ fn run(command: Cmd) -> Result<bool> {
         }
         Cmd::Run { select, input } => {
             let day = select.day.map_or_else(latest_day, Ok)?;
-            let tally = execute(day, &select, &[input.name()], Mode::Run)?;
+            let tally = execute(day, &select, &[input.resolve(day)?], Mode::Run)?;
             Ok(tally.failed == 0)
         }
         Cmd::Bench { select, input, time } => {
             let day = select.day.map_or_else(latest_day, Ok)?;
-            let tally = execute(day, &select, &[input.name()], Mode::Bench(time))?;
+            let tally = execute(day, &select, &[input.resolve(day)?], Mode::Bench(time))?;
             Ok(tally.failed == 0)
         }
         Cmd::Test { select } => test(&select),
@@ -374,17 +418,15 @@ fn langs_for(day: u8, chosen: &[Lang]) -> Result<Vec<Lang>> {
     Ok(langs)
 }
 
-/// Builds the selected languages for `day` and runs them on each named input.
-fn execute(day: u8, select: &Select, inputs: &[String], mode: Mode) -> Result<Tally> {
+/// Builds the selected languages for `day` and runs them on each input.
+fn execute(day: u8, select: &Select, inputs: &[Input], mode: Mode) -> Result<Tally> {
     let langs = langs_for(day, &select.lang)?;
     let parts: &[u8] = match &select.part {
         Some(part) => std::slice::from_ref(part),
         None => &[1, 2],
     };
-    let dir = data_dir(day);
-    let paths: Vec<PathBuf> = inputs.iter().map(|name| dir.join(format!("{name}.txt"))).collect();
-    if let Some(missing) = paths.iter().find(|path| !path.exists()) {
-        bail!("{} does not exist (`aoc fetch {day}` downloads the input and example)", rel(missing));
+    if let Some(missing) = inputs.iter().find(|input| !input.path.exists()) {
+        bail!("{} does not exist (`aoc fetch {day}` downloads the input and example)", rel(&missing.path));
     }
 
     let bins: Vec<_> = langs.iter().map(|&lang| (lang, runner::build(lang, day, select.debug))).collect();
@@ -394,9 +436,9 @@ fn execute(day: u8, select: &Select, inputs: &[String], mode: Mode) -> Result<Ta
     };
 
     let mut tally = Tally::default();
-    for (name, path) in inputs.iter().zip(&paths) {
-        println!("{} {}", bold(format!("Day {day}")), dim(format!("· {name}")));
-        let expected = read_answers(&path.with_extension("ans"));
+    for Input { label, path, temporary } in inputs {
+        println!("{} {}", bold(format!("Day {day}")), dim(format!("· {label}")));
+        let expected = if *temporary { Answers::default() } else { read_answers(&path.with_extension("ans")) };
 
         for (lang, bin) in &bins {
             for &part in parts {
@@ -523,6 +565,7 @@ fn test(select: &Select) -> Result<bool> {
             println!("{} {}", bold(format!("Day {day}")), dim(hint));
             continue;
         }
+        let inputs: Vec<Input> = inputs.iter().map(|name| Input::named(day, name)).collect();
         let tally = execute(day, select, &inputs, Mode::Test)?;
         total.passed += tally.passed;
         total.failed += tally.failed;
